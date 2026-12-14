@@ -57,6 +57,15 @@
       font-size: 1rem;
     }
 
+    #note {
+      display: none;
+      max-width: 22rem;
+      margin: 1.5rem auto 0;
+      color: #bbb;
+      font-size: 0.9rem;
+      line-height: 1.45;
+    }
+
     #reset-btn {
       display: none;
       position: fixed;
@@ -82,6 +91,7 @@
     <p>Tap to save your QR code screenshot.<br>It stays on your phone only.</p>
     <button id="pick-btn">Choose QR Screenshot</button>
     <p id="error"></p>
+    <p id="note"></p>
   </div>
 
   <button id="reset-btn">Change QR</button>
@@ -94,11 +104,24 @@
     const resetBtn  = document.getElementById('reset-btn');
     const fileInput = document.getElementById('file-input');
     const errorEl   = document.getElementById('error');
+    const noteEl    = document.getElementById('note');
 
-    // Cap the stored image so it always fits in localStorage (~5MB quota).
     // 1600px on the long edge keeps QR modules sharp enough to scan.
     const MAX_EDGE = 1600;
     const JPEG_QUALITY = 0.85;
+
+    // Durable storage. IndexedDB is the real copy: its quota is measured in
+    // device free space, so a screenshot never comes close to it. localStorage
+    // is still written as a mirror (older cached shells read it, and it keeps
+    // working if IndexedDB is unavailable), but it is best-effort on Android
+    // and Chrome may evict it when the phone runs low on space - which is why
+    // the QR used to vanish between visits.
+    const DB_NAME   = 'qr-card';
+    const DB_STORE  = 'images';
+    const DB_KEY    = 'qr';
+    const IMAGE_KEY = 'qr_image';
+    const SAVED_KEY = 'qr_saved_at';
+    const EVER_KEY  = 'qr_ever';
 
     function showQR(src) {
       qrDisplay.src = src;
@@ -124,6 +147,16 @@
       errorEl.style.display = 'none';
     }
 
+    function showNote(msg) {
+      noteEl.textContent = msg;
+      noteEl.style.display = 'block';
+    }
+
+    function hideNote() {
+      noteEl.textContent = '';
+      noteEl.style.display = 'none';
+    }
+
     function readBlobAsDataURL(blob) {
       return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -131,6 +164,41 @@
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(blob);
       });
+    }
+
+    // --- storage helpers -------------------------------------------------
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore(DB_STORE);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('indexedDB unavailable'));
+      });
+    }
+
+    function dbRequest(mode, run) {
+      return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, mode);
+        const req = run(tx.objectStore(DB_STORE));
+        tx.oncomplete = () => { db.close(); resolve(req.result); };
+        tx.onerror = () => { db.close(); reject(tx.error || req.error); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error('aborted')); };
+      }));
+    }
+
+    const dbGet = () => dbRequest('readonly', store => store.get(DB_KEY));
+    const dbPut = record => dbRequest('readwrite', store => store.put(record, DB_KEY));
+    const dbDelete = () => dbRequest('readwrite', store => store.delete(DB_KEY));
+
+    // Ask the browser to treat this origin's data as persistent, so it is not
+    // evicted when the device runs low on space. Android Chrome grants this
+    // without a prompt for installed / frequently used sites.
+    function requestPersistence() {
+      if (!navigator.storage || !navigator.storage.persist) return;
+      navigator.storage.persisted()
+        .then(already => already || navigator.storage.persist())
+        .catch(() => { /* best effort */ });
     }
 
     async function saveImage(file) {
@@ -153,36 +221,105 @@
         if (!jpeg) throw new Error('encode failed');
 
         const dataUrl = await readBlobAsDataURL(jpeg);
-        localStorage.setItem('qr_image', dataUrl);
+        const savedAt = new Date().toISOString();
+
+        // Write both copies: the QR is saved as long as either one lands.
+        let mirrored = false;
+        try {
+          localStorage.setItem(IMAGE_KEY, dataUrl);
+          mirrored = true;
+        } catch (err) { /* quota exceeded or storage disabled */ }
+
+        let durable = false;
+        try {
+          await dbPut({ dataUrl: dataUrl, savedAt: savedAt });
+          durable = true;
+        } catch (err) { /* IndexedDB unavailable */ }
+
+        if (!durable && !mirrored) {
+          showError('Could not save that image on this phone. Try again, or use a smaller screenshot.');
+          return;
+        }
+
+        // Canary: tells a later launch whether the whole store was wiped or
+        // only the image went missing.
+        try {
+          localStorage.setItem(SAVED_KEY, savedAt);
+          localStorage.setItem(EVER_KEY, '1');
+        } catch (err) { /* the canary is optional */ }
+
+        requestPersistence();
         hideError();
+        hideNote();
         fileInput.value = '';
         showQR(dataUrl);
       } catch (err) {
-        const msg = err && err.name === 'QuotaExceededError'
-          ? 'Image too large to save on this phone. Try a smaller screenshot.'
-          : 'Could not save that image. Please try another file.';
-        showError(msg);
+        showError('Could not save that image. Please try another file.');
       }
     }
 
-    // Load saved QR on launch
-    try {
-      const saved = localStorage.getItem('qr_image');
-      if (saved) showQR(saved);
-    } catch (err) {
-      showError('Saved image could not be read.');
+    // IndexedDB first (durable), then the localStorage mirror / legacy key.
+    async function loadSaved() {
+      try {
+        const record = await dbGet();
+        if (record && record.dataUrl) return record.dataUrl;
+      } catch (err) { /* unavailable - fall back to the mirror */ }
+
+      let legacy = null;
+      try { legacy = localStorage.getItem(IMAGE_KEY); } catch (err) { /* storage disabled */ }
+      if (!legacy) return null;
+
+      // Promote a pre-IndexedDB save so the next launch uses the durable copy.
+      try {
+        await dbPut({ dataUrl: legacy, savedAt: new Date().toISOString() });
+      } catch (err) { /* the mirror still works */ }
+      return legacy;
+    }
+
+    async function init() {
+      // Ask up front too: covers installs that have not saved since this update.
+      requestPersistence();
+
+      const saved = await loadSaved();
+      if (saved) {
+        showQR(saved);
+        return;
+      }
+
+      // Nothing stored. The canary distinguishes a first run from data that
+      // the browser removed, so a future "it forgot again" is explainable.
+      let ever = false;
+      let savedAt = null;
+      try {
+        ever = localStorage.getItem(EVER_KEY) === '1';
+        savedAt = localStorage.getItem(SAVED_KEY);
+      } catch (err) { /* storage disabled */ }
+
+      if (ever && savedAt) {
+        showNote("The saved QR image is missing, but this app's storage is intact. Please choose the screenshot again.");
+      } else if (ever) {
+        showNote("Your saved QR was cleared from this phone, either by the browser freeing space or by a storage cleanup. Choose the screenshot again, then add the app to your Home Screen so Android keeps it.");
+      }
     }
 
     pickBtn.addEventListener('click', () => fileInput.click());
-    resetBtn.addEventListener('click', () => {
-      try { localStorage.removeItem('qr_image'); } catch (err) { /* storage unavailable */ }
+    resetBtn.addEventListener('click', async () => {
+      try {
+        localStorage.removeItem(IMAGE_KEY);
+        localStorage.removeItem(SAVED_KEY);
+        localStorage.removeItem(EVER_KEY);
+      } catch (err) { /* storage unavailable */ }
+      dbDelete().catch(() => {});
       hideError();
+      hideNote();
       showSetup();
     });
 
     fileInput.addEventListener('change', () => {
       saveImage(fileInput.files[0]);
     });
+
+    init();
 
     // Register service worker (offline support)
     if ('serviceWorker' in navigator) {
